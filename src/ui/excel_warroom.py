@@ -741,9 +741,10 @@ def sync_snapshot_to_excel_app(
         xl.Visible = True
         xl.DisplayAlerts = False
 
-        # 尋找使用者是否已自行打開該活頁簿；如果使用者關閉了，絕對不要擅自重新打開
+        # 尋找使用者是否已自行打開該活頁簿（同時比對完整路徑與檔名，相容 Google Drive 虛擬磁碟路徑）
+        target_name = os.path.basename(abs_path).lower()
         for open_wb in xl.Workbooks:
-            if open_wb.FullName.lower() == abs_path.lower():
+            if open_wb.FullName.lower() == abs_path.lower() or open_wb.Name.lower() == target_name:
                 wb = open_wb
                 break
         if wb is None:
@@ -892,11 +893,14 @@ def main():
         print(f"✅ [{snap['timestamp']}] 單次更新完成 (寫入檔案: {saved_file}, 同步至開啟中Excel: {ok}) - 微台現價: {snap['market']['current_price']}, 訊號: {snap['orb']['action']}")
         return
 
-    # 迴圈定時同步
+    # 迴圈定時同步（共用單一 TaishinQuoteFeed 實例，避免每 10 秒重複初始化）
+    live_feed = TaishinQuoteFeed(auto_load_store=True)
+    cfg = load_excel_taishin_config()
     print(f"🚀 啟動 Excel 戰情室即時監控迴圈 (每 {args.interval} 秒刷新)... (按 Ctrl+C 可停止)")
     while True:
         try:
-            snap = collect_warroom_snapshot(pt=pt)
+            live_feed.ensure_fresh_data("TMFR1", cfg.get("sol_user_id", ""), cfg.get("sol_password", ""))
+            snap = collect_warroom_snapshot(feed=live_feed, pt=pt)
             save_snapshot_to_xlsx_file(snap, EXCEL_FILENAME)
             ok = sync_snapshot_to_excel_app(snap, EXCEL_FILENAME, pt=pt)
             print(f"[{snap['timestamp']}] 現價: {snap['market']['current_price']} | 訊號: {snap['orb']['action']} | 部位: {snap['paper_trader']['direction']} (同步開啟中Excel: {ok})")

@@ -29,6 +29,9 @@ echo   - 可直接在 Excel 儲存格 D5 輸入「平倉」手動緊急市價出
 echo   - 欲停止請關閉此視窗或按下 Ctrl+C
 echo.
 
+start "" "AI_Trading_WarRoom.xlsx"
+timeout /t 3 /nobreak >nul
+
 python -m src.ui.excel_warroom --loop --interval 10
 
 pause
