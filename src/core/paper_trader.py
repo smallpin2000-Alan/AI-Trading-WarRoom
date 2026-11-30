@@ -3,7 +3,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
+from functools import wraps
 from pathlib import Path
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timedelta, timezone
@@ -157,6 +159,18 @@ class OpenPosition:
     entry_atr: dict[int, float] = field(default_factory=dict)
 
 
+def _synchronized(fn):
+    """保護 PaperTradingEngine 狀態不被背景執行緒與多分頁同時改寫（使用可重入鎖 RLock）。"""
+    @wraps(fn)
+    def wrapper(self, *args, **kwargs):
+        lock = getattr(self, "_lock", None)
+        if lock is None:
+            return fn(self, *args, **kwargs)
+        with lock:
+            return fn(self, *args, **kwargs)
+    return wrapper
+
+
 class PaperTradingEngine:
     """
     紙上交易模擬撮合與風控中心引擎 (Paper Trading & Risk Center)
@@ -212,6 +226,7 @@ class PaperTradingEngine:
         self._last_exit_ts: float = 0.0
         self._last_entry_trading_day: Optional[str] = None  # 規則策略「一天只進場一次」的依據
         self.last_catchup_1m_ts: Optional[datetime] = None  # 離線補盤最後處理的 1 分 K 時間戳
+        self._lock: threading.RLock = threading.RLock()
 
     def _log(
         self,
@@ -229,6 +244,7 @@ class PaperTradingEngine:
         )
         self.audit_logs = [*self.audit_logs, entry][-MAX_AUDIT_LOGS:]
 
+    @_synchronized
     def start_session(self, credibility_passed: bool, simulation_override: bool = False) -> tuple[bool, str]:
         """
         啟動紙上交易會話。
@@ -327,6 +343,7 @@ class PaperTradingEngine:
             return "reverse"
         return "entry_long" if target_dir == 1 else "entry_short"
 
+    @_synchronized
     def stop_session(self, force_flat_price: Optional[float] = None) -> Optional[str]:
         """
         暫停紙上交易訊號接收。
@@ -348,6 +365,7 @@ class PaperTradingEngine:
         self._log("SYSTEM", "紙上交易已暫停自動訊號執行。")
         return None
 
+    @_synchronized
     def trigger_kill_switch(self, current_price: Optional[float] = None, reason: str = "使用者手動觸發一鍵緊急平倉") -> str:
         """
         一鍵緊急平倉並停止所有策略 (Kill Switch)
@@ -380,6 +398,7 @@ class PaperTradingEngine:
         self._log("KILL_SWITCH", msg)
         return msg
 
+    @_synchronized
     def close_position_manually(self, current_price: Optional[float] = None, reason: str = "手動平倉") -> tuple[bool, str]:
         """
         手動市價平倉（對話框「平倉」指令使用）。
@@ -401,6 +420,7 @@ class PaperTradingEngine:
         self.check_model_degradation()
         return True, msg
 
+    @_synchronized
     def reset_risk_locks(self, reset_daily_accounting: bool = True):
         """
         重置風控鎖定狀態（Kill Switch、單日虧損、獲利達標與模型退化鎖定）。
@@ -416,6 +436,7 @@ class PaperTradingEngine:
             self._daily_loss_baseline_pnl = self.realized_pnl
         self._log("SYSTEM", "已手動解除 Kill Switch / 單日損益 / 模型退化風控鎖定，並重置風控門檻。")
 
+    @_synchronized
     def reset_all_simulation(self, initial_capital: float = 100_000.0, save_to_disk: bool = True):
         """
         全部模擬重置：
@@ -683,6 +704,7 @@ class PaperTradingEngine:
             return True
         return False
 
+    @_synchronized
     def check_position_stops(self, current_price: float, df_bars: pl.DataFrame) -> Optional[str]:
         """
         獨立即時風控檢核（保鏢機制）：
@@ -751,6 +773,7 @@ class PaperTradingEngine:
             return f"{dir_zh}停利 ({tr.net_pnl:+,.0f} 元)"
         return None
 
+    @_synchronized
     def sync_with_ai_advice(
         self,
         action: Literal["BUY_LONG", "SELL_SHORT", "WAIT"],
@@ -857,6 +880,7 @@ class PaperTradingEngine:
             return f"{closed_msg}成功開立 {dir_zh} {self.position.contracts} 口 @ {self.position.entry_price:,.1f}"
         return f"{closed_msg}新倉未成立（詳見風控日誌）" if closed_msg else None
 
+    @_synchronized
     def sync_with_rule_signal(
         self,
         action: Literal["BUY_LONG", "SELL_SHORT", "WAIT"],
@@ -941,6 +965,7 @@ class PaperTradingEngine:
         dir_zh = "多單" if target_dir == 1 else "空單"
         return f"{source_note}：開立 {dir_zh} {self.position.contracts} 口 @ {self.position.entry_price:,.1f}"
 
+    @_synchronized
     def catch_up_missed_bars(
         self,
         bars_1m: pl.DataFrame,
@@ -1059,6 +1084,7 @@ class PaperTradingEngine:
         self.save_state_to_disk()
         return messages
 
+    @_synchronized
     def save_state_to_disk(self, file_path: Optional[str | Path] = None) -> None:
         """將虛擬操盤帳戶狀態（資金、部位、已平倉交易、風控日誌）持久化儲存至本地磁碟"""
         p = Path(file_path) if file_path is not None else DEFAULT_STATE_PATH
@@ -1114,6 +1140,7 @@ class PaperTradingEngine:
         # Cloud Run 無狀態：同步一份到 GCS，避免縮容或重新部署後狀態遺失（本機執行時不動作）
         state_sync.upload_in_background(p, content)
 
+    @_synchronized
     def load_state_from_disk(self, file_path: Optional[str | Path] = None) -> bool:
         """
         從本地磁碟恢復虛擬操盤帳戶狀態。

@@ -100,45 +100,50 @@ def _start_background_autopilot():
     """
     伺服器背景守護執行緒（每 30 秒執行一次）：
     在使用者短暫關閉分頁或 Cloud Run 容器存活期間（min-instances=0 休眠前 15~30 分鐘），
-    自動在背景定期拉取報價並守護持倉停損/平倉及規則訊號進場。
+    自動在背景定期拉取微台 (TMFR1) 報價並守護持倉停損/平倉及規則訊號進場。
     """
     def _worker():
+        bg_feed = TaishinQuoteFeed(auto_load_store=True)
         while True:
             try:
                 time.sleep(30)
                 holder = _get_global_paper_trader_holder()
                 pt: Optional[PaperTradingEngine] = holder.get("instance")
                 if pt is not None and (pt.is_active or pt.position is not None):
-                    # 讀取台新 API 微台最新即時報價
                     cfg = load_taishin_default_config()
                     u_id = cfg.get("sol_user_id", "")
                     pwd = cfg.get("sol_password", "")
-                    if u_id and pwd:
-                        feed = TaishinQuoteFeed.get_instance(u_id, pwd)
-                        snap = feed.get_market_snapshot("TMFR1")
-                        curr_p = snap.current_price if snap and snap.current_price > 0 else 0.0
-                        if curr_p > 0:
-                            bars_1m = feed.get_kbars("TMFR1", timeframe="1m", limit=300)
-                            bars_5m = feed.get_kbars("TMFR1", timeframe="5m", limit=100)
-                            now_tw = datetime.now(_TW_TZ if "_TW_TZ" in globals() else timezone(timedelta(hours=8))).replace(tzinfo=None)
-                            orb = compute_orb_state(bars_1m, now=now_tw, params=ORB_PARAMS)
-                            # 執行離線/背景補盤
-                            pt.catch_up_missed_bars(
-                                bars_1m, bars_5m, ORB_PARAMS,
-                                allow_multiple_entries=(ORB_PARAMS.max_entries_per_session > 1)
-                            )
-                            # 執行即時規則訊號與停損守護
-                            pt.sync_with_rule_signal(
-                                action=orb.action,
-                                current_price=curr_p,
-                                df_bars=bars_5m,
-                                flatten=orb.flatten,
-                                source_note=f"{orb.session_label}背景守護",
-                                allow_multiple_entries=(ORB_PARAMS.max_entries_per_session > 1),
-                                reentry_cooldown_sec=float(ORB_PARAMS.reentry_cooldown_minutes * 60),
-                            )
+                    bg_feed.ensure_fresh_data("TMFR1", u_id, pwd)
+                    bars_1m = bg_feed.get_bars(timeframe="1m", session="day_and_night")
+                    bars_5m = bg_feed.get_bars(timeframe="5m", session="day_and_night")
+                    tk = bg_feed.get_latest_tick()
+                    curr_p = (
+                        float(tk.price)
+                        if (tk and getattr(tk, "price", 0) > 0)
+                        else (float(bars_1m["close"][-1]) if bars_1m.height > 0 else 0.0)
+                    )
+                    if curr_p > 10000 and bars_1m.height > 0 and bars_5m.height > 0:
+                        bars_1m_tail = bars_1m.tail(300)
+                        bars_5m_tail = bars_5m.tail(120)
+                        now_tw = datetime.now(timezone(timedelta(hours=8))).replace(tzinfo=None)
+                        orb = compute_orb_state(bars_1m_tail, now=now_tw, params=ORB_PARAMS)
+                        # 執行離線/背景補盤
+                        pt.catch_up_missed_bars(
+                            bars_1m_tail, bars_5m_tail, ORB_PARAMS,
+                            allow_multiple_entries=(ORB_PARAMS.max_entries_per_session > 1),
+                        )
+                        # 執行即時規則訊號與停損守護
+                        pt.sync_with_rule_signal(
+                            action=orb.action,
+                            current_price=curr_p,
+                            df_bars=bars_5m_tail,
+                            flatten=orb.flatten,
+                            source_note=f"{orb.session_label}背景守護",
+                            allow_multiple_entries=(ORB_PARAMS.max_entries_per_session > 1),
+                            reentry_cooldown_sec=float(ORB_PARAMS.reentry_cooldown_minutes * 60),
+                        )
             except Exception as e:
-                logger.debug("背景自動操盤執行緒例外（忽略繼續）: %s", e)
+                logger.warning("背景自動操盤執行緒例外（將持續重試）: %s", e)
 
     t = threading.Thread(target=_worker, daemon=True, name="BackgroundAutopilotDaemon")
     t.start()
@@ -187,37 +192,89 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
-# 深色專業看盤主題 CSS
+# 清爽淺色簡潔風主題 CSS（現代金融終端風格：白底卡片、淡灰細框、等寬數字、低視覺噪音）
 st.markdown("""
 <style>
-    /* 隱藏不必要的空白與側邊欄按鈕干擾 */
+    :root {
+        --wr-bg: #F8FAFC;
+        --wr-card: #FFFFFF;
+        --wr-border: #E2E8F0;
+        --wr-text: #0F172A;
+        --wr-muted: #64748B;
+        --wr-primary: #2563EB;
+        --wr-up: #DC2626;
+        --wr-down: #059669;
+        --wr-warn: #B45309;
+    }
+    .stApp {
+        background-color: var(--wr-bg) !important;
+        color: var(--wr-text) !important;
+    }
     .block-container {
-        padding-top: 1.8rem !important;
+        padding-top: 1.2rem !important;
         padding-bottom: 2rem !important;
+        max-width: 1480px;
+    }
+    /* 卡片統一樣式 */
+    .wr-card {
+        background: var(--wr-card);
+        border: 1px solid var(--wr-border);
+        border-radius: 12px;
+        padding: 14px 18px;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
+        margin-bottom: 12px;
+    }
+    .wr-num {
+        font-variant-numeric: tabular-nums;
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    }
+    /* 精簡 Expander 外觀 */
+    [data-testid="stExpander"] {
+        background-color: #FFFFFF !important;
+        border: 1px solid #E2E8F0 !important;
+        border-radius: 10px !important;
+        box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
+    }
+    /* 按鈕圓角與清爽質感 */
+    .stButton > button {
+        border-radius: 8px !important;
+        font-weight: 600 !important;
+        transition: all 0.15s ease;
     }
     [data-testid="stMetricValue"],
     [data-testid="stMetricValue"] > div,
     [data-testid="stMetricValue"] * {
-        font-size: clamp(0.95rem, 1.2vw, 1.35rem) !important;
+        font-size: clamp(0.95rem, 1.2vw, 1.3rem) !important;
+        font-variant-numeric: tabular-nums;
         white-space: normal !important;
         overflow: visible !important;
         text-overflow: unset !important;
         word-break: break-word !important;
         line-height: 1.35 !important;
+        color: #0F172A !important;
     }
     [data-testid="stMetricLabel"],
     [data-testid="stMetricLabel"] > div,
     [data-testid="stMetricLabel"] p {
-        font-size: 0.85rem !important;
+        font-size: 0.82rem !important;
+        color: #64748B !important;
         white-space: normal !important;
         line-height: 1.25 !important;
     }
     h1 {
-        font-size: 1.65rem !important;
-        margin-bottom: 0.2rem !important;
+        font-size: 1.5rem !important;
+        font-weight: 700 !important;
+        color: #0F172A !important;
+        margin-bottom: 0.15rem !important;
+        letter-spacing: -0.01em;
     }
-    h2, h3 {
-        font-size: 1.2rem !important;
+    h2, h3, h5 {
+        color: #0F172A !important;
+        font-weight: 700 !important;
+    }
+    hr {
+        border-color: #E2E8F0 !important;
+        margin: 0.85rem 0 !important;
     }
 </style>
 """, unsafe_allow_html=True)
@@ -380,7 +437,7 @@ def render_credibility_start(pt: PaperTradingEngine, bars: pl.DataFrame, unlock_
             st.rerun()
 
 
-APP_VERSION = "v2.12.0"
+APP_VERSION = "v2.13.0"
 _refreshing_advice_keys: set[str] = set()
 
 
@@ -453,12 +510,19 @@ def main():
     elapsed_sec = time.time() - st.session_state["last_active_time"]
     is_idle_sleeping = elapsed_sec > 1800  # 30 分鐘
 
-    # ==================== 頂部標題區（標示軟體版本號） ====================
-    st.title(f"🎯 AI 智慧看盤與多空決策戰情室 `{APP_VERSION}`")
-    st.caption(f"🏷️ **版本號：{APP_VERSION} (2026-11-17 Excel戰情室雙向看盤＋保本鎖利＋真突破版)** ｜ 🛡️ 串接台新官方 API 與期交所 0 延遲 K 線 • 開盤區間突破規則多空決策（AI 僅供參考） • 純報價零下單風險")
+    # ==================== 頂部標題區（極簡清爽風格） ====================
     history_updater = get_history_updater()
-    if history_updater is not None:
-        st.caption(f"📚 期交所歷史資料自動更新：{history_updater.last_result}")
+    hist_note = f" ｜ 期交所歷史：{history_updater.last_result}" if history_updater is not None else ""
+    st.markdown(
+        '<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">'
+        '<div style="display:flex; align-items:center; gap:10px;">'
+        '<span style="font-size:22px; font-weight:800; color:#0F172A; letter-spacing:-0.02em;">微台期貨智慧看盤戰情室</span>'
+        f'<span style="font-size:12px; font-weight:600; color:#2563EB; background:#EFF6FF; border:1px solid #BFDBFE; padding:2px 9px; border-radius:999px;">{APP_VERSION}</span>'
+        '</div>'
+        f'<span style="font-size:12.5px; color:#64748B;">純報價接收・日夜雙盤規則模擬・零實盤下單風險{hist_note}</span>'
+        '</div>',
+        unsafe_allow_html=True,
+    )
 
     if is_idle_sleeping:
         st.warning("⏰【智慧防呆休眠中】您已連續看盤超過 30 分鐘。為保護雲端免費額度（確保 0 元），自動刷新已暫停。")
@@ -638,7 +702,7 @@ def main():
                         symbol=clean_sym,
                         timeframe=chart_tf,
                         gemini_api_key=default_cfg.get("gemini_api_key", ""),
-                        gemini_model=default_cfg.get("gemini_model", "gemini-2.5-flash"),
+                        gemini_model=default_cfg.get("gemini_model", "gemini-3.5-flash-lite"),
                         cloud_intel=intel_snap,
                         fast_local_only=True,
                     )
@@ -664,7 +728,7 @@ def main():
                 _p_copy = curr_price
                 _sig_copy = bar_sig
                 _key_copy = default_cfg.get("gemini_api_key", "")
-                _mdl_copy = default_cfg.get("gemini_model", "gemini-2.5-flash")
+                _mdl_copy = default_cfg.get("gemini_model", "gemini-3.5-flash-lite")
 
                 def _bg_compute_gemini():
                     try:
@@ -693,110 +757,112 @@ def main():
 
         # 📡 伺服器資料拉取驗證狀態列（僅在確實從遠端伺服器拉到資料後才會顯示綠色與更新時間）
         if sync_info["is_synced"]:
-            sync_border = "#089981"
-            sync_bg = "rgba(8, 153, 129, 0.12)"
-            sync_badge = f"🟢 已從伺服器拉取最新資料（{sync_info['seconds_ago']} 秒前驗證）"
+            sync_dot = "#059669"
+            sync_pill_bg = "#ECFDF5"
+            sync_pill_border = "#A7F3D0"
+            sync_badge = f"已連線・{sync_info['seconds_ago']} 秒前更新"
         else:
-            sync_border = "#f0b90b"
-            sync_bg = "rgba(240, 185, 11, 0.12)"
-            sync_badge = "🟡 尚未從伺服器拉取最新資料（目前顯示快取，請點擊上方「🚀 連線 / 重新 AI 分析」）"
+            sync_dot = "#D97706"
+            sync_pill_bg = "#FFFBEB"
+            sync_pill_border = "#FDE68A"
+            sync_badge = "顯示本機快取（點擊右上角重新連線）"
 
         latest_1m_str = sync_info["bar_time_str"] if sync_info["bar_time_str"] != "--" else last_bar_time_str
         bar_display_label = latest_1m_str
 
-        st.markdown(f"""
-        <div style="background-color: {sync_bg}; border: 1px solid {sync_border}; border-radius: 8px; padding: 8px 16px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; font-size: 13.5px; color: #e0e3eb;">
-            <div><b>📡 伺服器同步狀態：</b><span style="color: {sync_border}; font-weight: 700;">{sync_badge}</span> &nbsp;|&nbsp; <b>{mkt_status_label}</b></div>
-            <div>🕒 <b>伺服器最後更新時間：</b><span style="color: #40c4ff; font-weight: 700;">{sync_info['pull_time_str']} (台灣時間)</span> &nbsp;|&nbsp; 📊 <b>最新 K 棒時間：</b><span style="color: #f0b90b; font-weight: 700;">{bar_display_label}</span> &nbsp;|&nbsp; 🔗 <b>來源：</b>{sync_info['source']}</div>
-        </div>
-        """, unsafe_allow_html=True)
-
-        # ⚡ 頂部完整當日盤況與 Tick 流速遙測橫幅列（對齊專業期貨交易介面規格，禁止 4 空白縮排）
+        # ⚡ 整合式清爽純白報價與同步狀態卡（取代原本雜亂的兩條深色橫幅）
         mkt_stats = feed.get_market_stats_summary()
         p_chg = mkt_stats["change_val"]
         p_pct = mkt_stats["change_pct"]
-        chg_color = "#ef5350" if p_chg > 0 else ("#26a69a" if p_chg < 0 else "#cfd8dc")
+        chg_color = "#DC2626" if p_chg > 0 else ("#059669" if p_chg < 0 else "#475569")
         chg_sign = "+" if p_chg > 0 else ""
         chg_arrow = "▲" if p_chg > 0 else ("▼" if p_chg < 0 else "—")
         basis_v = mkt_stats.get("basis_val", 0.0)
-        basis_sign = "▲+" if basis_v > 0 else ("▼" if basis_v < 0 else "")
-        basis_col = "#ef5350" if basis_v > 0 else ("#26a69a" if basis_v < 0 else "#cfd8dc")
+        basis_sign = "+" if basis_v > 0 else ""
+        basis_col = "#DC2626" if basis_v > 0 else ("#059669" if basis_v < 0 else "#475569")
 
         top_stats_html = (
-            '<div style="background: linear-gradient(90deg, #131722 0%, #1a233a 100%); border: 1px solid #2a2e39; border-radius: 8px; padding: 10px 16px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; color: #d1d4dc;">'
-            '<div style="display: flex; align-items: baseline; gap: 10px;">'
-            f'<span style="font-size: 16px; font-weight: 700; color: #ffffff;">{ts_symbol}</span>'
-            f'<span style="font-size: 26px; font-weight: 800; color: {chg_color}; font-family: monospace;">{mkt_stats["current_price"]:,.1f}</span>'
-            f'<span style="font-size: 14px; font-weight: 700; color: {chg_color};">{chg_arrow} {chg_sign}{p_chg:,.1f} ({chg_sign}{p_pct:.2f}%)</span>'
+            '<div class="wr-card" style="padding:14px 20px; margin-bottom:12px;">'
+            '<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px;">'
+            '<div style="display:flex; align-items:baseline; gap:12px; flex-wrap:wrap;">'
+            f'<span style="font-size:17px; font-weight:700; color:#0F172A;">{ts_symbol}</span>'
+            f'<span class="wr-num" style="font-size:28px; font-weight:800; color:{chg_color}; letter-spacing:-0.02em;">{mkt_stats["current_price"]:,.1f}</span>'
+            f'<span class="wr-num" style="font-size:14px; font-weight:700; color:{chg_color};">{chg_arrow} {chg_sign}{p_chg:,.1f} ({chg_sign}{p_pct:.2f}%)</span>'
             '</div>'
-            '<div style="display: flex; gap: 15px; font-size: 13px; font-family: monospace; flex-wrap: wrap;">'
-            f'<div><span style="color: #787b86;">開</span> <b style="color: #e0e3eb;">{mkt_stats["open_p"]:,.1f}</b></div>'
-            f'<div><span style="color: #787b86;">高</span> <b style="color: #ef5350;">{mkt_stats["high_p"]:,.1f}</b></div>'
-            f'<div><span style="color: #787b86;">低</span> <b style="color: #26a69a;">{mkt_stats["low_p"]:,.1f}</b></div>'
-            f'<div><span style="color: #787b86;">昨收</span> <b style="color: #cfd8dc;">{mkt_stats["prev_close"]:,.1f}</b></div>'
-            f'<div><span style="color: #787b86;">總量</span> <b style="color: #f0b90b;">{mkt_stats["total_vol"]:,}</b></div>'
-            f'<div><span style="color: #ef5350;">漲停</span> <b style="color: #ef5350;">{mkt_stats["limit_up"]:,.1f}</b></div>'
-            f'<div><span style="color: #26a69a;">跌停</span> <b style="color: #26a69a;">{mkt_stats["limit_down"]:,.1f}</b></div>'
-            f'<div><span style="color: #787b86;">價差(20MA)</span> <b style="color: {basis_col};">{basis_sign}{basis_v:,.1f}</b></div>'
+            '<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap; font-size:12px;">'
+            f'<span style="background:{sync_pill_bg}; border:1px solid {sync_pill_border}; color:{sync_dot}; padding:3px 10px; border-radius:999px; font-weight:600;">● {sync_badge}</span>'
+            f'<span style="background:#F1F5F9; border:1px solid #E2E8F0; color:#334155; padding:3px 10px; border-radius:999px; font-weight:600;">{mkt_status_label}</span>'
+            f'<span style="color:#64748B;">K棒 {bar_display_label} ｜ {sync_info["source"]}</span>'
             '</div>'
-            '<div style="display: flex; gap: 10px; align-items: center; font-size: 12.5px;">'
-            f'<div style="background: rgba(0,230,118,0.12); border: 1px solid #00e676; border-radius: 4px; padding: 2px 8px; color: #00e676;">⚡ 流速 <b>{mkt_stats["ticks_per_sec"]}</b> tick/秒</div>'
-            f'<div style="background: rgba(41,182,246,0.12); border: 1px solid #29b6f6; border-radius: 4px; padding: 2px 8px; color: #29b6f6;">📶 外盤 <b style="color:#ff5252;">{mkt_stats["outer_ratio"]}%</b> / 內盤 <b style="color:#00e676;">{mkt_stats["inner_ratio"]}%</b></div>'
+            '</div>'
+            '<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:12px; margin-top:10px; padding-top:10px; border-top:1px solid #F1F5F9; font-size:13px;">'
+            '<div class="wr-num" style="display:flex; gap:18px; flex-wrap:wrap; color:#334155;">'
+            f'<div><span style="color:#64748B;">開</span> <b>{mkt_stats["open_p"]:,.1f}</b></div>'
+            f'<div><span style="color:#64748B;">高</span> <b style="color:#DC2626;">{mkt_stats["high_p"]:,.1f}</b></div>'
+            f'<div><span style="color:#64748B;">低</span> <b style="color:#059669;">{mkt_stats["low_p"]:,.1f}</b></div>'
+            f'<div><span style="color:#64748B;">昨收</span> <b>{mkt_stats["prev_close"]:,.1f}</b></div>'
+            f'<div><span style="color:#64748B;">總量</span> <b>{mkt_stats["total_vol"]:,}</b></div>'
+            f'<div><span style="color:#64748B;">漲停</span> <b style="color:#DC2626;">{mkt_stats["limit_up"]:,.1f}</b></div>'
+            f'<div><span style="color:#64748B;">跌停</span> <b style="color:#059669;">{mkt_stats["limit_down"]:,.1f}</b></div>'
+            f'<div><span style="color:#64748B;">20MA價差</span> <b style="color:{basis_col};">{basis_sign}{basis_v:,.1f}</b></div>'
+            '</div>'
+            '<div class="wr-num" style="display:flex; gap:10px; align-items:center; font-size:12px;">'
+            f'<span style="background:#F8FAFC; border:1px solid #E2E8F0; border-radius:6px; padding:2px 8px; color:#334155;">流速 <b>{mkt_stats["ticks_per_sec"]}</b> /秒</span>'
+            f'<span style="background:#F8FAFC; border:1px solid #E2E8F0; border-radius:6px; padding:2px 8px; color:#334155;">外盤 <b style="color:#DC2626;">{mkt_stats["outer_ratio"]}%</b> / 內盤 <b style="color:#059669;">{mkt_stats["inner_ratio"]}%</b></span>'
+            '</div>'
             '</div>'
             '</div>'
         )
         st.markdown(top_stats_html, unsafe_allow_html=True)
 
-        # 顏色主題與收盤休市狀態設定
+        # 顏色主題與收盤休市狀態設定（清爽淺色系）
         if not is_mkt_open:
-            box_color = "#64b5f6"
-            bg_color = "rgba(100, 181, 246, 0.10)"
-            banner_title = f"🌙 {mkt_status_label} — 已停止交易（暫停盤中 AI 分析）"
+            box_color = "#2563EB"
+            bg_color = "#EFF6FF"
+            banner_title = f"{mkt_status_label} — 已停止交易（暫停盤中 AI 分析）"
             banner_rationale = (
                 f"目前 `{ts_symbol}` 已收盤停止交易，最後收盤價為 <b>{curr_price:,.1f} {unit}</b>（最後 K 棒時間：{bar_display_label}）。"
                 f"收盤休市期間暫停盤中 AI 分析（AI 僅供參考，模擬倉依開盤區間突破規則下單）。"
             )
         else:
             if advice.action == "BUY_LONG":
-                box_color = "#089981"
-                bg_color = "rgba(8, 153, 129, 0.14)"
+                box_color = "#DC2626"
+                bg_color = "#FEF2F2"
             elif advice.action == "SELL_SHORT":
-                box_color = "#f23645"
-                bg_color = "rgba(242, 54, 69, 0.14)"
+                box_color = "#059669"
+                bg_color = "#ECFDF5"
             else:
-                box_color = "#f0b90b"
-                bg_color = "rgba(240, 185, 11, 0.14)"
+                box_color = "#B45309"
+                bg_color = "#FFFBEB"
             banner_title = f"{advice.action_label}（AI 分析僅供參考，不影響模擬倉下單）"
             banner_rationale = advice.rationale
 
         # 🤖 AI 分析收進預設收合的折疊區：僅供參考，不影響模擬倉下單（多空方向由下方規則訊號決定）
-        ai_box = st.expander(f"🤖 AI 盤勢分析（僅供參考，不影響下單）｜目前 AI 看法：{advice.action_label}", expanded=False)
-        # AI 決策大橫幅卡片（整合台新 Nova API 量化三要素：【指標】➔【訊號】➔【方法】＋ 近期回測獲利因子）
-        # 注意：禁止任何開頭 4 空白縮排，避免被 Streamlit 誤判為 <pre><code> 程式碼區塊
+        ai_box = st.expander(f"AI 盤勢分析（僅供參考）｜ 目前看法：{advice.action_label}", expanded=False)
         taishin_tri_block = ""
         if is_mkt_open and getattr(advice, "indicator_summary", ""):
             ens_block = ""
             if getattr(advice, "ensemble_votes_summary", ""):
-                ens_block = f'<div style="color: #69f0ae; margin-top: 2px;">⚡ <b>【量化矩陣大腦】：</b>{advice.ensemble_votes_summary} ｜ 最適戰法：<b>{advice.ensemble_best_model}</b></div>'
+                ens_block = f'<div style="color:#047857; margin-top:2px;"><b>【量化矩陣大腦】：</b>{advice.ensemble_votes_summary} ｜ 最適戰法：<b>{advice.ensemble_best_model}</b></div>'
 
             taishin_tri_block = (
-                '<div style="margin-top: 10px; padding-top: 10px; border-top: 1px dashed rgba(255,255,255,0.16); font-size: 13.5px; color: #cfd8dc; line-height: 1.65;">'
+                '<div style="margin-top:10px; padding-top:10px; border-top:1px dashed #CBD5E1; font-size:13.5px; color:#334155; line-height:1.65;">'
                 f'{ens_block}'
-                f'<div>📐 <b>【指標 (Indicator)】：</b>{advice.indicator_summary}</div>'
-                f'<div>🚦 <b>【訊號 (Signal)】：</b>{advice.signal_summary}</div>'
-                f'<div>🎯 <b>【方法 (Method)】：</b>{advice.method_summary}</div>'
-                f'<div style="color: #40c4ff; margin-top: 2px;">📊 <b>【近期 K 棒回測驗證】：</b>{advice.backtest_summary}</div>'
+                f'<div><b>【指標】：</b>{advice.indicator_summary}</div>'
+                f'<div><b>【訊號】：</b>{advice.signal_summary}</div>'
+                f'<div><b>【方法】：</b>{advice.method_summary}</div>'
+                f'<div style="color:#2563EB; margin-top:2px;"><b>【近期回測】：</b>{advice.backtest_summary}</div>'
                 '</div>'
             )
 
         ai_box.markdown(
-            f'<div style="background-color: {bg_color}; border: 2px solid {box_color}; border-radius: 12px; padding: 18px 24px; margin-bottom: 18px;">'
-            '<div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; margin-bottom: 6px;">'
-            f'<span style="font-size: 15px; font-weight: 600; color: #b2b5be;">📌 分析標的：{ts_symbol} &nbsp;|&nbsp; 週期：{chart_tf} &nbsp;|&nbsp; 市場狀態：{advice.regime_label if is_mkt_open else "🌙 已收盤休市"}</span>'
-            f'<span style="font-size: 13px; color: #848e9c;">分析引擎：{advice.source if is_mkt_open else "收盤休市模式"} (更新於 {advice.generated_at})</span>'
+            f'<div style="background-color:{bg_color}; border:1px solid #E2E8F0; border-left:4px solid {box_color}; border-radius:10px; padding:14px 18px; margin-bottom:14px;">'
+            '<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; margin-bottom:6px;">'
+            f'<span style="font-size:13.5px; font-weight:600; color:#475569;">標的：{ts_symbol} ｜ 週期：{chart_tf} ｜ 狀態：{advice.regime_label if is_mkt_open else "已收盤休市"}</span>'
+            f'<span style="font-size:12.5px; color:#64748B;">引擎：{advice.source if is_mkt_open else "收盤休市模式"}（{advice.generated_at}）</span>'
             '</div>'
-            f'<div style="font-size: 18px; font-weight: 700; color: {box_color}; margin: 4px 0 8px 0;">{banner_title}</div>'
-            f'<div style="font-size: 15.5px; color: #e0e3eb; line-height: 1.65;">💬 <b>{"AI 盤勢解讀與建議理由" if is_mkt_open else "收盤狀態說明"}：</b>{banner_rationale}</div>'
+            f'<div style="font-size:17px; font-weight:700; color:{box_color}; margin:4px 0 8px 0;">{banner_title}</div>'
+            f'<div style="font-size:14.5px; color:#0F172A; line-height:1.65;"><b>{"盤勢解讀" if is_mkt_open else "收盤說明"}：</b>{banner_rationale}</div>'
             f'{taishin_tri_block}'
             '</div>',
             unsafe_allow_html=True,
@@ -838,15 +904,15 @@ def main():
         top_news_preview = intel_snap.news_headlines[0] if intel_snap.news_headlines else "暫無重大突發新聞"
 
         ai_box.markdown(f"""
-        <div style="background-color: rgba(30, 34, 45, 0.75); border: 1px solid #2b3139; border-radius: 10px; padding: 12px 18px; margin: 12px 0 6px 0; font-size: 13.5px; color: #d1d4dc;">
-            <div style="font-weight: 700; color: #f0b90b; margin-bottom: 6px;">
-                🌐 Google 雲端四維度綜合情報雷達（已納入 AI 下一階段趨勢預估）
+        <div style="background-color:#FFFFFF; border:1px solid #E2E8F0; border-radius:10px; padding:12px 16px; margin:10px 0 6px 0; font-size:13.5px; color:#0F172A;">
+            <div style="font-weight:700; color:#2563EB; margin-bottom:8px;">
+                Google 雲端四維度情報雷達
             </div>
-            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px;">
-                <div>🌍 <b>國際連動：</b>{intel_snap.global_bias_label}<br/><span style="color:#848e9c; font-size:12.5px;">{intel_snap.global_summary_text}</span></div>
-                <div>📰 <b>即時新聞：</b>{intel_snap.news_sentiment_label}<br/><span style="color:#848e9c; font-size:12.5px;">{top_news_preview[:42]}</span></div>
-                <div>☁️ <b>雲端籌碼庫：</b>{"🟢 已連線" if intel_snap.gcs_connected else "⚪ 本地模式"}<br/><span style="color:#848e9c; font-size:12.5px;">{intel_snap.institutional_note}</span></div>
-                <div>🎯 <b>策略勝率與實盤：</b><br/><span style="color:#40c4ff; font-weight:600;">{radar_strategy_display}</span><br/><span style="color:#848e9c; font-size:12px;">{radar_live_subnote}</span></div>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(220px, 1fr)); gap:10px;">
+                <div><b>國際連動：</b>{intel_snap.global_bias_label}<br/><span style="color:#64748B; font-size:12.5px;">{intel_snap.global_summary_text}</span></div>
+                <div><b>即時新聞：</b>{intel_snap.news_sentiment_label}<br/><span style="color:#64748B; font-size:12.5px;">{top_news_preview[:42]}</span></div>
+                <div><b>雲端籌碼庫：</b>{"已連線" if intel_snap.gcs_connected else "本地模式"}<br/><span style="color:#64748B; font-size:12.5px;">{intel_snap.institutional_note}</span></div>
+                <div><b>策略勝率與實盤：</b><br/><span style="color:#2563EB; font-weight:600;">{radar_strategy_display}</span><br/><span style="color:#64748B; font-size:12px;">{radar_live_subnote}</span></div>
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -910,65 +976,66 @@ def main():
             tmf_bars_1m if tmf_bars_1m is not None else TaishinQuoteFeed._empty_bars_df(), now=now_tw, params=ORB_PARAMS
         )
         sess_tag = getattr(orb, "session_label", "日盤")
-        # 規則訊號大卡片（模擬倉的多空方向唯一依據）
+        # 規則訊號卡片（清爽純白卡片＋左側狀態彩條，台股習慣紅多綠空）
         if orb.flatten:
-            orb_title, orb_color, orb_bg = "⏰ 收盤前 / 盤間休市：不開新倉，持倉強制平倉", "#848e9c", "rgba(132, 142, 156, 0.14)"
+            orb_title, orb_color, orb_pill_bg = "收盤前 / 盤間休市：不開新倉，持倉強制平倉", "#475569", "#F1F5F9"
         elif orb.action == "BUY_LONG":
-            orb_title, orb_color, orb_bg = f"🟢 {sess_tag}突破區間上緣：做多", "#089981", "rgba(8, 153, 129, 0.16)"
+            orb_title, orb_color, orb_pill_bg = f"{sess_tag}突破區間上緣：做多訊號", "#DC2626", "#FEF2F2"
         elif orb.action == "SELL_SHORT":
-            orb_title, orb_color, orb_bg = f"🔴 {sess_tag}跌破區間下緣：做空", "#f23645", "rgba(242, 54, 69, 0.16)"
+            orb_title, orb_color, orb_pill_bg = f"{sess_tag}跌破區間下緣：做空訊號", "#059669", "#ECFDF5"
         elif not orb.range_ready:
-            orb_title, orb_color, orb_bg = f"⏳ {sess_tag}開盤區間形成中：觀望", "#f0b90b", "rgba(240, 185, 11, 0.14)"
+            orb_title, orb_color, orb_pill_bg = f"{sess_tag}開盤區間形成中：觀望", "#B45309", "#FFFBEB"
         else:
-            orb_title, orb_color, orb_bg = f"⚪ {sess_tag}價格於區間內整理：等待突破進場", "#f0b90b", "rgba(240, 185, 11, 0.14)"
+            orb_title, orb_color, orb_pill_bg = f"{sess_tag}區間整理中：等待突破", "#475569", "#F8FAFC"
 
         if orb.range_high is not None and orb.range_low is not None:
             range_html = (
-                f"<div>📈 <b>區間上緣：</b><span style='font-size:20px;font-weight:700;color:#e0e3eb;'>{orb.range_high:,.0f}</span></div>"
-                f"<div>📉 <b>區間下緣：</b><span style='font-size:20px;font-weight:700;color:#e0e3eb;'>{orb.range_low:,.0f}</span></div>"
-                f"<div>📏 <b>區間寬度：</b>{orb.range_high - orb.range_low:,.0f} 點</div>"
+                f"<div><span style='color:#64748B;font-size:12px;'>區間上緣</span><br/><span class='wr-num' style='font-size:19px;font-weight:700;color:#0F172A;'>{orb.range_high:,.0f}</span></div>"
+                f"<div><span style='color:#64748B;font-size:12px;'>區間下緣</span><br/><span class='wr-num' style='font-size:19px;font-weight:700;color:#0F172A;'>{orb.range_low:,.0f}</span></div>"
+                f"<div><span style='color:#64748B;font-size:12px;'>區間寬度</span><br/><span class='wr-num' style='font-size:17px;font-weight:700;color:#334155;'>{orb.range_high - orb.range_low:,.0f} 點</span></div>"
             )
             if tmf_curr_p > 0:
                 range_html += (
-                    f"<div>💹 <b>微台現價：</b>{tmf_curr_p:,.0f}"
-                    f"<br/><span style='font-size:12.5px;color:#848e9c;'>距上緣 {orb.range_high - tmf_curr_p:+,.0f} ／ 距下緣 {orb.range_low - tmf_curr_p:+,.0f} 點</span></div>"
+                    f"<div><span style='color:#64748B;font-size:12px;'>微台現價</span><br/><span class='wr-num' style='font-size:19px;font-weight:700;color:#0F172A;'>{tmf_curr_p:,.0f}</span>"
+                    f"<br/><span class='wr-num' style='font-size:11.5px;color:#64748B;'>距上 {orb.range_high - tmf_curr_p:+,.0f} ／ 距下 {orb.range_low - tmf_curr_p:+,.0f}</span></div>"
                 )
             if orb.session_vwap is not None:
                 vwap_diff = tmf_curr_p - orb.session_vwap if tmf_curr_p > 0 else 0
                 range_html += (
-                    f"<div>⚖️ <b>當盤 VWAP：</b><span style='font-size:18px;font-weight:700;color:#38bdf8;'>{orb.session_vwap:,.0f}</span>"
-                    f"<br/><span style='font-size:12.5px;color:{'#089981' if vwap_diff >= 0 else '#f23645'};'>現價 {'偏多 (+' if vwap_diff >= 0 else '偏空 ('}{vwap_diff:,.0f}點)</span></div>"
+                    f"<div><span style='color:#64748B;font-size:12px;'>當盤 VWAP</span><br/><span class='wr-num' style='font-size:17px;font-weight:700;color:#2563EB;'>{orb.session_vwap:,.0f}</span>"
+                    f"<br/><span class='wr-num' style='font-size:11.5px;color:{'#DC2626' if vwap_diff >= 0 else '#059669'};'>{'偏多 +' if vwap_diff >= 0 else '偏空 '}{vwap_diff:,.0f} 點</span></div>"
                 )
             if orb.vol_ratio is not None or orb.body_ratio is not None:
                 v_str = f"{orb.vol_ratio:.1f}x" if orb.vol_ratio is not None else "--"
                 b_str = f"{int(orb.body_ratio * 100)}%" if orb.body_ratio is not None else "--"
                 range_html += (
-                    f"<div>🔥 <b>量能／K棒品質：</b>"
-                    f"<br/><span style='font-size:13.5px;color:#facc15;'>量比 {v_str} ｜ 實體 {b_str}</span></div>"
+                    f"<div><span style='color:#64748B;font-size:12px;'>量能／K棒實體</span>"
+                    f"<br/><span class='wr-num' style='font-size:14px;font-weight:600;color:#334155;'>量比 {v_str} ｜ 實體 {b_str}</span></div>"
                 )
         else:
-            range_html = f"<div>{sess_tag}開盤區間將於開盤起 {ORB_PARAMS.range_minutes} 分鐘內形成</div>"
-        
-        note_str = f"<div style='margin-top:4px;font-size:13.5px;color:#38bdf8;'>🔍 突破品質觀測：{orb.quality_note}</div>" if orb.quality_note else ""
+            range_html = f"<div style='color:#64748B;'>{sess_tag}開盤區間將於開盤起 {ORB_PARAMS.range_minutes} 分鐘內形成</div>"
+
+        note_str = f"<div style='margin-top:4px;font-size:12.5px;color:#2563EB;'>突破品質觀測：{orb.quality_note}</div>" if orb.quality_note else ""
         breakout_html = (
-            f"<div style='margin-top:8px;font-size:15px;color:#e0e3eb;'>⚡ {orb.reason}：{orb.breakout_ts:%H:%M} 收盤 {orb.breakout_price:,.0f}</div>{note_str}"
-            if orb.breakout_ts else f"<div style='margin-top:8px;font-size:15px;color:#cfd8dc;'>📝 {orb.reason}</div>{note_str}"
+            f"<div style='margin-top:8px;font-size:13.5px;color:#0F172A;'><b>{orb.reason}</b>（{orb.breakout_ts:%H:%M} 收盤 {orb.breakout_price:,.0f}）</div>{note_str}"
+            if orb.breakout_ts else f"<div style='margin-top:8px;font-size:13.5px;color:#475569;'>{orb.reason}</div>{note_str}"
         )
         st.markdown(
-            f'<div style="background-color: {orb_bg}; border: 2px solid {orb_color}; border-radius: 12px; padding: 18px 24px; margin: 10px 0 14px 0;">'
-            '<div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap;">'
-            f'<span style="font-size: 15px; font-weight: 600; color: #b2b5be;">📐 規則訊號：日夜雙盤開盤區間 ＋ 波段箱型突破（微台 TMF，目前盤別：{sess_tag}）｜ 模擬倉依此下單</span>'
-            f'<span style="font-size: 13px; color: #848e9c;">更新於 {now_tw:%H:%M:%S}</span>'
+            f'<div class="wr-card" style="border-left:4px solid {orb_color}; padding:16px 20px;">'
+            '<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">'
+            f'<div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">'
+            f'<span style="font-size:13px; font-weight:600; color:#64748B;">開盤區間＋波段箱型規則（{sess_tag}）</span>'
+            f'<span style="font-size:14px; font-weight:700; color:{orb_color}; background:{orb_pill_bg}; padding:3px 12px; border-radius:999px;">{orb_title}</span>'
             '</div>'
-            f'<div style="font-size: 30px; font-weight: 800; color: {orb_color}; margin: 10px 0 12px 0;">{orb_title}</div>'
-            '<div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; font-size: 14.5px; color: #d1d4dc;">'
+            f'<span style="font-size:12px; color:#94A3B8;">更新於 {now_tw:%H:%M:%S}</span>'
+            '</div>'
+            '<div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(150px, 1fr)); gap:12px; margin-top:12px; padding-top:10px; border-top:1px solid #F1F5F9;">'
             f'{range_html}'
             '</div>'
             f'{breakout_html}'
-            f'<div style="margin-top:10px;padding-top:8px;border-top:1px dashed rgba(255,255,255,0.16);font-size:13px;color:#9aa0a6;">'
-            f'規則：日盤＋夜盤全時段監控，突破開盤區間或近 {ORB_PARAMS.rolling_box_minutes} 分鐘整理箱型（含 0.1 倍 ATR 濾網）即進場，'
-            f'不限一天一次（出場後冷卻 {ORB_PARAMS.reentry_cooldown_minutes} 分鐘即可捕捉下一波機會）；'
-            f'日盤 {ORB_PARAMS.flatten_at:%H:%M}、夜盤 {ORB_PARAMS.night_flatten_at:%H:%M} 收盤前強制平倉；停損停利沿用 ATR 設定。</div>'
+            f'<div style="margin-top:8px; padding-top:8px; border-top:1px dashed #E2E8F0; font-size:12px; color:#64748B;">'
+            f'規則：日夜雙盤監控，突破開盤區間或近 {ORB_PARAMS.rolling_box_minutes} 分鐘箱型（0.1 ATR 濾網）即進場，出場冷卻 {ORB_PARAMS.reentry_cooldown_minutes} 分鐘；'
+            f'日盤 {ORB_PARAMS.flatten_at:%H:%M}、夜盤 {ORB_PARAMS.night_flatten_at:%H:%M} 強制平倉；ATR 動態停損停利。</div>'
             '</div>',
             unsafe_allow_html=True,
         )
@@ -1002,30 +1069,32 @@ def main():
         ret_pct = ((total_eq - pt.initial_capital) / pt.initial_capital) * 100.0
 
         pos_str = "空手等待訊號"
-        pos_color = "#848e9c"
+        pos_color = "#64748B"
         if pt.position is not None:
-            dir_zh = "🟢 多單" if pt.position.direction == 1 else "🔴 空單"
-            sl_info = f" (停損: {pt.position.stop_loss_price:,.1f})" if pt.position.stop_loss_price else ""
-            pos_str = f"{dir_zh} {pt.position.contracts} 口 @ {pt.position.entry_price:,.1f}{sl_info}"
-            pos_color = "#00e676" if pt.position.direction == 1 else "#ff5252"
+            dir_zh = "多單" if pt.position.direction == 1 else "空單"
+            sl_info = f"（停損 {pt.position.stop_loss_price:,.1f}）" if pt.position.stop_loss_price else ""
+            pos_str = f"{dir_zh} {pt.position.contracts} 口 @ {pt.position.entry_price:,.1f} {sl_info}"
+            pos_color = "#DC2626" if pt.position.direction == 1 else "#059669"
 
-        status_badge = "🟢 自動操盤運作中" if pt.is_active else "⏸ 自動操盤已暫停"
+        status_badge = "● 自動操盤運作中" if pt.is_active else "● 自動操盤已暫停"
+        badge_color = "#059669" if pt.is_active else "#64748B"
+        badge_bg = "#ECFDF5" if pt.is_active else "#F1F5F9"
         if pt.kill_switch_locked:
-            status_badge = "🚨 Kill Switch 鎖定中"
+            status_badge, badge_color, badge_bg = "● Kill Switch 鎖定中", "#DC2626", "#FEF2F2"
         elif pt.daily_loss_locked:
-            status_badge = "🛑 單日風控鎖定中"
+            status_badge, badge_color, badge_bg = "● 單日風控鎖定中", "#DC2626", "#FEF2F2"
 
         st.markdown(f"""
-        <div style="background-color: rgba(22, 26, 37, 0.9); border: 2px solid #2962ff; border-radius: 12px; padding: 16px 20px; margin: 10px 0 16px 0;">
-            <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; margin-bottom: 8px;">
-                <span style="font-size: 17px; font-weight: 700; color: #40c4ff;">🤖 AI 期貨自動模擬操盤中心（微台 TMF 1口模擬）</span>
-                <span style="font-size: 13.5px; font-weight: 600; padding: 3px 10px; border-radius: 6px; background-color: rgba(41, 98, 255, 0.2); color: #82b1ff;">{status_badge}</span>
+        <div class="wr-card" style="border-left:4px solid #2563EB; padding:16px 20px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; margin-bottom:12px;">
+                <span style="font-size:15.5px; font-weight:700; color:#0F172A;">微台 TMF 模擬操盤帳戶（1 口模擬）</span>
+                <span style="font-size:12.5px; font-weight:600; padding:3px 11px; border-radius:999px; background-color:{badge_bg}; color:{badge_color};">{status_badge}</span>
             </div>
-            <div style="display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; font-size: 14px;">
-                <div>💼 <b>虛擬總權益：</b><span style="color:#ffffff; font-weight:700; font-size:16px;">{total_eq:,.0f} 元</span> <span style="font-size:12px; color:{'#00e676' if ret_pct>=0 else '#ff5252'};">({ret_pct:+.2f}%)</span></div>
-                <div>📊 <b>持倉部位：</b><span style="color:{pos_color}; font-weight:700;">{pos_str}</span></div>
-                <div>💰 <b>未實現損益：</b><span style="color:{'#00e676' if unrealized_pnl>=0 else '#ff5252'}; font-weight:700;">{unrealized_pnl:+,.0f} 元</span></div>
-                <div>🎯 <b>已實現損益：</b><span style="color:{'#00e676' if pt.realized_pnl>=0 else '#ff5252'}; font-weight:700;">{pt.realized_pnl:+,.0f} 元 ({len(pt.closed_trades)}筆)</span></div>
+            <div style="display:grid; grid-template-columns:repeat(auto-fit, minmax(180px, 1fr)); gap:14px;">
+                <div><span style="font-size:12px; color:#64748B;">虛擬總權益</span><br/><span class="wr-num" style="color:#0F172A; font-weight:800; font-size:20px;">{total_eq:,.0f} 元</span> <span class="wr-num" style="font-size:12.5px; font-weight:600; color:{'#DC2626' if ret_pct>=0 else '#059669'};">({ret_pct:+.2f}%)</span></div>
+                <div><span style="font-size:12px; color:#64748B;">目前持倉</span><br/><span class="wr-num" style="color:{pos_color}; font-weight:700; font-size:15px;">{pos_str}</span></div>
+                <div><span style="font-size:12px; color:#64748B;">未實現損益</span><br/><span class="wr-num" style="color:{'#DC2626' if unrealized_pnl>=0 else '#059669'}; font-weight:700; font-size:18px;">{unrealized_pnl:+,.0f} 元</span></div>
+                <div><span style="font-size:12px; color:#64748B;">已實現損益</span><br/><span class="wr-num" style="color:{'#DC2626' if pt.realized_pnl>=0 else '#059669'}; font-weight:700; font-size:18px;">{pt.realized_pnl:+,.0f} 元</span> <span style="font-size:12px; color:#64748B;">({len(pt.closed_trades)} 筆)</span></div>
             </div>
         </div>
         """, unsafe_allow_html=True)
@@ -1317,21 +1386,21 @@ def main():
             spd_v = mkt_stats.get("spread", 1.0)
 
             chart_header_html = (
-                '<div style="background: rgba(19, 23, 34, 0.95); border: 1px solid #2a2e39; border-radius: 6px; padding: 6px 12px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 8px; font-family: monospace; font-size: 13px;">'
-                '<div style="display: flex; align-items: center; gap: 6px;">'
-                f'<div style="background: #26a69a; color: #ffffff; padding: 2px 10px; border-radius: 4px; font-weight: 700;">買進 {bid_v:,.0f}</div>'
-                f'<div style="background: #1e222d; color: #29b6f6; padding: 2px 8px; border-radius: 4px; border: 1px solid #2a2e39; font-weight: 700;">{spd_v:,.0f}</div>'
-                f'<div style="background: #ef5350; color: #ffffff; padding: 2px 10px; border-radius: 4px; font-weight: 700;">賣出 {ask_v:,.0f}</div>'
+                '<div class="wr-num" style="background:#FFFFFF; border:1px solid #E2E8F0; border-radius:10px; padding:8px 14px; margin-bottom:8px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; font-size:12.5px;">'
+                '<div style="display:flex; align-items:center; gap:6px;">'
+                f'<div style="background:#ECFDF5; color:#047857; border:1px solid #A7F3D0; padding:2px 10px; border-radius:6px; font-weight:700;">買進 {bid_v:,.0f}</div>'
+                f'<div style="background:#F8FAFC; color:#475569; border:1px solid #E2E8F0; padding:2px 8px; border-radius:6px; font-weight:700;">{spd_v:,.0f}</div>'
+                f'<div style="background:#FEF2F2; color:#B91C1C; border:1px solid #FECACA; padding:2px 10px; border-radius:6px; font-weight:700;">賣出 {ask_v:,.0f}</div>'
                 '</div>'
-                '<div style="display: flex; gap: 10px; color: #d1d4dc; font-size: 12.5px; flex-wrap: wrap;">'
-                f'<span>開 <b style="color:#ffffff;">{last_open:,.1f}</b></span>'
-                f'<span>高 <b style="color:#ef5350;">{last_high:,.1f}</b></span>'
-                f'<span>低 <b style="color:#26a69a;">{last_low:,.1f}</b></span>'
-                f'<span>收 <b style="color:#ffffff;">{last_close:,.1f}</b></span>'
-                f'<span>量 <b style="color:#f0b90b;">{last_vol:,}</b></span>'
-                f'<span style="color: #ffa726;">MA5 <b>{last_ma5:,.1f}</b></span>'
-                f'<span style="color: #29b6f6;">MA20 <b>{last_ma20:,.1f}</b></span>'
-                f'<span style="color: #ba68c8;">MA60 <b>{last_ma60:,.1f}</b></span>'
+                '<div style="display:flex; gap:12px; color:#475569; font-size:12.5px; flex-wrap:wrap;">'
+                f'<span>開 <b style="color:#0F172A;">{last_open:,.1f}</b></span>'
+                f'<span>高 <b style="color:#DC2626;">{last_high:,.1f}</b></span>'
+                f'<span>低 <b style="color:#059669;">{last_low:,.1f}</b></span>'
+                f'<span>收 <b style="color:#0F172A;">{last_close:,.1f}</b></span>'
+                f'<span>量 <b style="color:#B45309;">{last_vol:,}</b></span>'
+                f'<span style="color:#EA580C;">MA5 <b>{last_ma5:,.1f}</b></span>'
+                f'<span style="color:#2563EB;">MA20 <b>{last_ma20:,.1f}</b></span>'
+                f'<span style="color:#7C3AED;">MA60 <b>{last_ma60:,.1f}</b></span>'
                 '</div>'
                 '</div>'
             )
@@ -1466,7 +1535,7 @@ def main():
                     e_lbl = _resolve_chart_x_label(tr.entry_time)
                     x_lbl = _resolve_chart_x_label(tr.exit_time)
                     if e_lbl:
-                        arr_color = "#ef5350" if tr.direction == 1 else "#26a69a"
+                        arr_color = "#DC2626" if tr.direction == 1 else "#059669"
                         arr_text = f"▲ 進買{tr.contracts} @ {tr.entry_price:,.0f}" if tr.direction == 1 else f"▼ 進空{tr.contracts} @ {tr.entry_price:,.0f}"
                         fig_k.add_annotation(
                             x=e_lbl,
@@ -1476,15 +1545,15 @@ def main():
                             arrowhead=2,
                             arrowcolor=arr_color,
                             ay=32 if tr.direction == 1 else -32,
-                            font=dict(color="#ffffff", size=10.5),
-                            bgcolor="rgba(19, 23, 34, 0.9)",
+                            font=dict(color="#0F172A", size=10.5),
+                            bgcolor="rgba(255, 255, 255, 0.94)",
                             bordercolor=arr_color,
-                            borderwidth=1,
+                            borderwidth=1.5,
                             row=1,
                             col=1,
                         )
                     if x_lbl:
-                        x_color = "#00e676" if tr.net_pnl > 0 else "#ff5252"
+                        x_color = "#DC2626" if tr.net_pnl > 0 else "#059669"
                         x_text = f"▼ 出賣{tr.contracts} @ {tr.exit_price:,.0f}" if tr.direction == 1 else f"▲ 出買{tr.contracts} @ {tr.exit_price:,.0f}"
                         fig_k.add_annotation(
                             x=x_lbl,
@@ -1494,10 +1563,10 @@ def main():
                             arrowhead=2,
                             arrowcolor=x_color,
                             ay=-32 if tr.direction == 1 else 32,
-                            font=dict(color="#ffffff", size=10),
-                            bgcolor="rgba(19, 23, 34, 0.9)",
+                            font=dict(color="#0F172A", size=10),
+                            bgcolor="rgba(255, 255, 255, 0.94)",
                             bordercolor=x_color,
-                            borderwidth=1,
+                            borderwidth=1.5,
                             row=1,
                             col=1,
                         )
@@ -1555,15 +1624,20 @@ def main():
             )
 
             fig_k.update_layout(
-                template="plotly_dark",
-                height=580,
-                margin=dict(l=15, r=60, t=80, b=25),
+                template="plotly_white",
+                paper_bgcolor="#FFFFFF",
+                plot_bgcolor="#FFFFFF",
+                font=dict(color="#334155", size=12),
+                height=560,
+                margin=dict(l=15, r=60, t=72, b=25),
                 xaxis_rangeslider_visible=False,
-                xaxis=dict(**shared_x_cfg, showticklabels=False),
-                xaxis2=dict(**shared_x_cfg, showticklabels=True),
+                xaxis=dict(**shared_x_cfg, showticklabels=False, gridcolor="#F1F5F9"),
+                xaxis2=dict(**shared_x_cfg, showticklabels=True, gridcolor="#F1F5F9"),
                 yaxis=dict(
                     range=[y_min - y_pad, y_max + y_pad],
                     fixedrange=False,
+                    gridcolor="#F1F5F9",
+                    zerolinecolor="#E2E8F0",
                 ),
                 yaxis2=dict(
                     title="量",
@@ -1576,8 +1650,8 @@ def main():
                     y=1.03,
                     xanchor="left",
                     x=0,
-                    bgcolor="rgba(0,0,0,0)",
-                    font=dict(size=11),
+                    bgcolor="rgba(255,255,255,0.85)",
+                    font=dict(size=11, color="#334155"),
                 ),
                 dragmode="pan",
                 uirevision=f"unified_k_{clean_sym}_{chart_tf}_{vis_bars_opt}_{last_label}",
@@ -1666,17 +1740,17 @@ def main():
                 st.caption(f"目前無『{filter_mode}』相關紀錄")
 
         with bot_col2:
-            st.markdown("##### ⚡ 成交明細 (Time & Sales)")
+            st.markdown("##### 成交明細 (Time & Sales)")
             out_r = mkt_stats.get("outer_ratio", 50.0)
             in_r = mkt_stats.get("inner_ratio", 50.0)
             ratio_bar_html = (
-                '<div style="margin-bottom: 6px; font-size: 11.5px; font-family: monospace;">'
-                '<div style="display: flex; justify-content: space-between; margin-bottom: 2px;">'
-                f'<span style="color: #ff5252; font-weight: 700;">外盤買進 {out_r:.0f}%</span>'
-                f'<span style="color: #00e676; font-weight: 700;">內盤賣出 {in_r:.0f}%</span>'
+                '<div class="wr-num" style="margin-bottom:6px; font-size:11.5px;">'
+                '<div style="display:flex; justify-content:space-between; margin-bottom:3px;">'
+                f'<span style="color:#DC2626; font-weight:700;">外盤買進 {out_r:.0f}%</span>'
+                f'<span style="color:#059669; font-weight:700;">內盤賣出 {in_r:.0f}%</span>'
                 '</div>'
-                '<div style="width: 100%; height: 6px; background: #00e676; border-radius: 3px; overflow: hidden;">'
-                f'<div style="width: {out_r}%; height: 100%; background: #ff5252;"></div>'
+                '<div style="width:100%; height:6px; background:#059669; border-radius:999px; overflow:hidden;">'
+                f'<div style="width:{out_r}%; height:100%; background:#DC2626;"></div>'
                 '</div>'
                 '</div>'
             )
@@ -1686,19 +1760,19 @@ def main():
                 for tk in reversed(recent_ticks[-15:]):
                     t_ms = tk.timestamp.strftime("%H:%M:%S") + f".{tk.timestamp.microsecond // 1000:03d}"
                     tk_side = getattr(tk, "side", 0)
-                    t_color = "#ff5252" if tk_side == 1 else ("#00e676" if tk_side == -1 else "#ffffff")
+                    t_color = "#DC2626" if tk_side == 1 else ("#059669" if tk_side == -1 else "#334155")
                     side_tag = "外" if tk_side == 1 else ("內" if tk_side == -1 else "—")
                     t_list_html.append(
-                        '<div style="display: flex; justify-content: space-between; padding: 2px 4px; font-family: monospace; font-size: 12.5px; border-bottom: 1px solid rgba(255,255,255,0.05);">'
-                        f'<span style="color: #787b86;">{t_ms}</span>'
-                        f'<span style="color: {t_color}; font-weight: 700;">{tk.price:,.1f} <small>({side_tag})</small></span>'
-                        f'<span style="color: {t_color}; font-weight: 700;">{tk.volume}</span>'
+                        '<div class="wr-num" style="display:flex; justify-content:space-between; padding:3px 6px; font-size:12.5px; border-bottom:1px solid #F1F5F9;">'
+                        f'<span style="color:#64748B;">{t_ms}</span>'
+                        f'<span style="color:{t_color}; font-weight:700;">{tk.price:,.1f} <small>({side_tag})</small></span>'
+                        f'<span style="color:{t_color}; font-weight:700;">{tk.volume}</span>'
                         '</div>'
                     )
                 all_t_html = "".join(t_list_html)
                 ts_box_html = (
                     f'{ratio_bar_html}'
-                    f'<div style="background: #131722; border: 1px solid #2a2e39; border-radius: 6px; padding: 6px; height: 195px; overflow-y: auto;">{all_t_html}</div>'
+                    f'<div style="background:#FFFFFF; border:1px solid #E2E8F0; border-radius:10px; padding:6px; height:195px; overflow-y:auto;">{all_t_html}</div>'
                 )
                 st.markdown(ts_box_html, unsafe_allow_html=True)
             else:
@@ -1706,16 +1780,16 @@ def main():
                 st.caption("等待即時 Tick 成交中...")
 
         with bot_col3:
-            st.markdown("##### 🖥️ 系統訊息 (Execution Log)")
+            st.markdown("##### 系統訊息 (Execution Log)")
             sys_logs = []
             if pt.position is not None and pt.position.take_profit_price:
                 tp_pts = abs(pt.position.take_profit_price - pt.position.entry_price)
                 tp_side = "賣" if pt.position.direction == 1 else "買"
                 sys_logs.append(
-                    '<div style="padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,0.04); font-size: 12px; font-family: monospace;">'
-                    f'<span style="color: #787b86;">{pt.position.entry_time[-8:]}</span> '
-                    '<span style="color: #f0b90b; font-weight: 700;">[自動停利]</span> '
-                    f'<span style="color: #cfd8dc;">掛出 {tp_side} {pt.position.contracts} 口 @ {pt.position.take_profit_price:,.0f} (成交價 +{tp_pts:.0f}點)</span>'
+                    '<div class="wr-num" style="padding:3px 0; border-bottom:1px solid #F1F5F9; font-size:12px;">'
+                    f'<span style="color:#64748B;">{pt.position.entry_time[-8:]}</span> '
+                    '<span style="color:#B45309; font-weight:700;">[自動停利]</span> '
+                    f'<span style="color:#0F172A;">掛出 {tp_side} {pt.position.contracts} 口 @ {pt.position.take_profit_price:,.0f} (+{tp_pts:.0f}點)</span>'
                     '</div>'
                 )
             if pt.audit_logs:
@@ -1723,19 +1797,19 @@ def main():
                     t_short = l.timestamp[-8:]
                     ev = l.event_type
                     ev_zh = "模擬成交" if ev == "ORDER_FILL" else ("風控停損" if ev == "STOP_OUT" else ("風控攔截" if ev == "RISK_BREACH" else ev))
-                    ev_color = "#00e676" if ev == "ORDER_FILL" else ("#ff5252" if ev in ["RISK_BREACH", "STOP_OUT"] else "#40c4ff")
+                    ev_color = "#059669" if ev == "ORDER_FILL" else ("#DC2626" if ev in ["RISK_BREACH", "STOP_OUT"] else "#2563EB")
                     sys_logs.append(
-                        '<div style="padding: 2px 0; border-bottom: 1px solid rgba(255,255,255,0.04); font-size: 12px; font-family: monospace;">'
-                        f'<span style="color: #787b86;">{t_short}</span> '
-                        f'<span style="color: {ev_color}; font-weight: 700;">[{ev_zh}]</span> '
-                        f'<span style="color: #cfd8dc;">{l.message}</span>'
+                        '<div class="wr-num" style="padding:3px 0; border-bottom:1px solid #F1F5F9; font-size:12px;">'
+                        f'<span style="color:#64748B;">{t_short}</span> '
+                        f'<span style="color:{ev_color}; font-weight:700;">[{ev_zh}]</span> '
+                        f'<span style="color:#334155;">{l.message}</span>'
                         '</div>'
                     )
             else:
-                sys_logs.append('<div style="color: #787b86; font-size: 12px; font-family: monospace;">[系統初始化完成，已載入台新與期交所即時 K 棒...]</div>')
+                sys_logs.append('<div style="color:#64748B; font-size:12px;">[系統初始化完成，已載入台新與期交所即時 K 棒...]</div>')
 
             all_sys_html = "".join(sys_logs)
-            sys_box_html = f'<div style="background: #0d1117; border: 1px solid #30363d; border-radius: 6px; padding: 8px; height: 225px; overflow-y: auto;">{all_sys_html}</div>'
+            sys_box_html = f'<div style="background:#FFFFFF; border:1px solid #E2E8F0; border-radius:10px; padding:8px 10px; height:225px; overflow-y:auto;">{all_sys_html}</div>'
             st.markdown(sys_box_html, unsafe_allow_html=True)
 
     _render_unified_war_room()

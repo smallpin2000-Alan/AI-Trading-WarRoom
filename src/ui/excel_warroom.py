@@ -344,13 +344,30 @@ def get_mock_or_cached_kbars() -> Tuple[pl.DataFrame, pl.DataFrame]:
             })
         df_1m = pl.DataFrame(rows)
 
-    # 確保 1m 欄位統一
-    if "ts" not in df_1m.columns and "datetime" in df_1m.columns:
-        df_1m = df_1m.rename({"datetime": "ts"})
+    # 確保 1m 欄位統一為 timestamp (Datetime)
+    if "timestamp" not in df_1m.columns:
+        if "ts" in df_1m.columns:
+            df_1m = df_1m.rename({"ts": "timestamp"})
+        elif "datetime" in df_1m.columns:
+            df_1m = df_1m.rename({"datetime": "timestamp"})
+    if "timestamp" in df_1m.columns and df_1m["timestamp"].dtype == pl.Utf8:
+        df_1m = df_1m.with_columns(
+            pl.col("timestamp").str.strptime(pl.Datetime, "%Y-%m-%d %H:%M:%S", strict=False)
+        )
 
-    # 合成 5m K 棒
+    # 使用 Polars group_by_dynamic 真正合成 5m K 棒（避免不存在的 IndicatorEngine.resample_kbars）
     try:
-        df_5m = IndicatorEngine.resample_kbars(df_1m, "5m")
+        df_5m = (
+            df_1m.sort("timestamp")
+            .group_by_dynamic("timestamp", every="5m")
+            .agg([
+                pl.col("open").first().alias("open"),
+                pl.col("high").max().alias("high"),
+                pl.col("low").min().alias("low"),
+                pl.col("close").last().alias("close"),
+                pl.col("volume").sum().alias("volume"),
+            ])
+        )
     except Exception:
         df_5m = df_1m.tail(30)
 
@@ -370,7 +387,7 @@ def collect_warroom_snapshot(
     now_dt = datetime.now(TW_TZ).replace(tzinfo=None)
     now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
 
-    # 1. 取得行情快照與 K 棒
+    # 1. 取得行情快照與 K 棒（改用 TaishinQuoteFeed 真實存在的 API）
     bars_1m: Optional[pl.DataFrame] = None
     bars_5m: Optional[pl.DataFrame] = None
     curr_price: float = 0.0
@@ -378,20 +395,27 @@ def collect_warroom_snapshot(
 
     if feed is None and cfg.get("sol_user_id") and cfg.get("sol_password"):
         try:
-            feed = TaishinQuoteFeed.get_instance(cfg["sol_user_id"], cfg["sol_password"])
+            feed = TaishinQuoteFeed(auto_load_store=True)
+            feed.ensure_fresh_data(symbol, cfg["sol_user_id"], cfg["sol_password"])
         except Exception as e:
-            logger.debug("無法連接台新 API: %s", e)
+            logger.warning("Excel 戰情室連線台新報價失敗，退回快取: %s", e)
 
     if feed is not None:
         try:
-            snap = feed.get_market_snapshot(symbol)
-            if snap and snap.current_price > 0:
-                curr_price = float(snap.current_price)
+            if getattr(feed, "symbol", None) != symbol:
+                feed.ensure_fresh_data(symbol, cfg.get("sol_user_id", ""), cfg.get("sol_password", ""))
+            tk = feed.get_latest_tick()
+            if tk and getattr(tk, "price", 0) > 0:
+                curr_price = float(tk.price)
                 quote_status = "連線正常 (台新API)"
-            bars_1m = feed.get_kbars(symbol, timeframe="1m", limit=300)
-            bars_5m = feed.get_kbars(symbol, timeframe="5m", limit=100)
+            bars_1m = feed.get_bars(timeframe="1m", session="day_and_night")
+            bars_5m = feed.get_bars(timeframe="5m", session="day_and_night")
+            if bars_1m is not None and bars_1m.height > 300:
+                bars_1m = bars_1m.tail(300)
+            if bars_5m is not None and bars_5m.height > 100:
+                bars_5m = bars_5m.tail(100)
         except Exception as e:
-            logger.debug("從 feed 讀取資料失敗: %s", e)
+            logger.warning("Excel 戰情室從 feed 讀取 K 棒失敗: %s", e)
 
     if bars_1m is None or len(bars_1m) == 0:
         bars_1m, bars_5m = get_mock_or_cached_kbars()

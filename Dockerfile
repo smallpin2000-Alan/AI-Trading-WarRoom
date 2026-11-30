@@ -6,7 +6,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PORT=8080 \
     TZ=Asia/Taipei \
-    GCS_BUCKET=point-api-512405-stock-history
+    GCS_BUCKET=gen-lang-client-0810159359-stock-history
 
 COPY PY_TradeD-0.1.17.10-py3-none-any.whl /app/
 RUN pip install --no-cache-dir \
@@ -22,6 +22,7 @@ RUN pip install --no-cache-dir \
     /app/PY_TradeD-0.1.17.10-py3-none-any.whl
 
 COPY app.py /app/
+COPY .streamlit /app/.streamlit
 COPY config /app/config
 COPY strategies /app/strategies
 COPY src /app/src
